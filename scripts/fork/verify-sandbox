@@ -5,7 +5,7 @@
 # what each step must return. Evidence: the PASS/FAIL lines on stdout (also <case>/log/verify.txt with --keep).
 # No Claude token needed; network only if rootless docker has to pull gcc:latest.
 #   scripts/fork/verify-sandbox [--keep]     --keep leaves the case in ~/rea/cases for inspection
-# Measured 2026-12-12 on DESK: 76 s warm; the first REA call after a deploy adds ~4 min (docker load of the image).
+# Measured 2026-12-12 on DESK: 76 s and 138 s warm (the latter with other docker jobs running); the first REA call after a deploy adds ~4 min (docker load of the image).
 set -euo pipefail
 
 keep=no; [ "${1:-}" != --keep ] || keep=yes
