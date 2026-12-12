@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# Gate of the akunito/rea fork. main = upstream (morluto/rea) + the fork-only paths in FORK_PATHS, nothing
+# else. dotfiles (user/app/rea/rea-agents.nix) builds REA from this fork at an upstream release commit that
+# only a TAG of akunito/rea holds (rea-agents-6.5.0 = 3b79af28 is not on main, measured 2026-12-12).
+#   scripts/fork/gate                fast tier: self-test + fork checks on HEAD + pin held by an origin tag
+#   scripts/fork/gate --rev SHA      same, on SHA
+#   scripts/fork/gate --full         + upstream's own `npm run check:fast` (typecheck + lint) in docker
+#   scripts/fork/gate --self-test    only the negative tests of the checks
+#   scripts/fork/gate --push REMOTE URL LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA   (.githooks/pre-push)
+set -euo pipefail
+# Hooks in a linked worktree export GIT_DIR (and friends); left set, every `git -C <temp repo>` of the
+# self-test would write into the REAL repo. Repo root comes from this script's path, not from git.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+
+FORK_PATHS='^(CLAUDE\.md$|\.githooks/|scripts/fork/|\.claude/)'
+UPSTREAM_REF=refs/remotes/upstream/main
+UPSTREAM_URL_RE='morluto/rea'   # matched lower-cased; a remote NAMED upstream counts too
+PIN_FILE=${REA_DOTFILES:-$HOME/.dotfiles}/user/app/rea/rea-agents.nix
+ZERO=0000000000000000000000000000000000000000
+
+fail() { echo "gate: FAIL: $*" >&2; return 1; }
+
+# No `producer | grep -q` anywhere: with pipefail, grep -q exiting early SIGPIPEs the producer (exit 141)
+# and a match reads as a failure on a big tree.
+has_fork_files() { local l; l=$(git -C "$1" ls-tree -r --name-only "$2"); grep -qE "$FORK_PATHS" <<<"$l"; }
+
+read_pin() { # pinfile -> 40-hex rev
+  [ -f "$1" ] || fail "pin file $1 not found. Fix: set REA_DOTFILES to the dotfiles checkout" || return 1
+  local pins
+  pins=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";.*/\1/p' "$1")
+  [ "$(grep -c . <<<"$pins")" = 1 ] || fail "expected exactly one 40-hex 'rev = \"...\";' line in $1, found: ${pins:-none}" || return 1
+  echo "$pins"
+}
+
+# Everything that differs from the upstream commit a fork branch is built on must be a fork-only path;
+# otherwise the next upstream merge conflicts and fork edits hide inside upstream code.
+check_fork_delta() { # repo rev
+  local repo=$1 rev=$2 base bad
+  git -C "$repo" rev-parse -q --verify "$UPSTREAM_REF" >/dev/null ||
+    fail "no $UPSTREAM_REF. Fix: git remote add upstream git@github.com:morluto/rea.git && git fetch upstream" || return 1
+  base=$(git -C "$repo" merge-base "$rev" "$UPSTREAM_REF") ||
+    fail "$rev shares no history with $UPSTREAM_REF" || return 1
+  bad=$(git -C "$repo" diff --name-only "$base" "$rev" | grep -Ev "$FORK_PATHS" || true)
+  [ -z "$bad" ] || fail "fork branch changes upstream paths (vs $(git -C "$repo" rev-parse --short "$base")):
+$bad
+Fix: upstream code changes go on a branch off upstream/main WITHOUT fork files (PR to morluto/rea); main only takes upstream merges + fork files ($FORK_PATHS). If upstream moved: git fetch upstream" || return 1
+}
+
+# The rev dotfiles builds must stay held by a tag of the fork remote, or a fresh REA build can lose its source.
+check_pin() { # repo remote pinfile
+  local repo=$1 remote=$2 pin tags
+  pin=$(read_pin "$3") || return 1
+  tags=$(git -C "$repo" ls-remote --tags "$remote") || fail "cannot list the tags of $remote (network?)" || return 1
+  awk -v p="$pin" '$1 == p { f = 1 } END { exit !f }' <<<"$tags" ||
+    fail "dotfiles pins rea-agents at $pin but no tag on $remote points at it.
+Fix: push the upstream release tag (git fetch upstream --tags && git push $remote rea-agents-<version>); never delete or move release tags" || return 1
+}
+
+# Fork-only files must never reach morluto/rea.
+check_upstream_push() { # repo rev
+  local bad
+  bad=$(git -C "$1" ls-tree -r --name-only "$2" | grep -E "$FORK_PATHS" || true)
+  [ -z "$bad" ] || fail "push to upstream carries fork-only files:
+$bad
+Fix: branch off upstream/main (git switch -c pr/x upstream/main) and cherry-pick only the upstream change" || return 1
+}
+
+# One line of the pre-push protocol. Branches WITH fork files are fork branches (fork delta must hold);
+# branches without them are upstream-PR branches, except main, which must keep them.
+is_upstream() { [ "$1" = upstream ] || [[ "${2,,}" =~ $UPSTREAM_URL_RE ]]; } # remote url
+
+check_push() { # repo remote url local_ref local_sha remote_ref remote_sha pinfile
+  local repo=$1 remote=$2 url=$3 lsha=$5 rref=$6 rsha=$7 pinfile=$8 pin
+  if [ "$lsha" = "$ZERO" ]; then
+    [ "$rref" != refs/heads/main ] || fail "deleting main. Fix: do not; main is the fork's trunk" || return 1
+    case "$rref" in refs/tags/*)
+      pin=$(read_pin "$pinfile") || return 1
+      [ "$(git -C "$repo" rev-parse -q --verify "$rsha^{commit}" 2>/dev/null || echo "$rsha")" != "$pin" ] ||
+        fail "deleting $rref, the tag that holds the rev dotfiles builds ($pin). Fix: keep it; bump the dotfiles pin first" || return 1 ;;
+    esac
+    return 0
+  fi
+  if is_upstream "$remote" "$url"; then check_upstream_push "$repo" "$lsha"; return; fi
+  case "$rref" in refs/heads/*) ;; *) return 0 ;; esac
+  if has_fork_files "$repo" "$lsha"; then
+    check_fork_delta "$repo" "$lsha"
+  elif [ "$rref" = refs/heads/main ]; then
+    fail "main without the fork files ($FORK_PATHS). Fix: main = upstream merges + fork files; never reset it to upstream/main" || return 1
+  fi
+}
+
+self_test() ( # subshell: the temp repos are removed on every exit path
+  local t r out n=0
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  r=$t/remote.git; git init -q --bare "$r"
+  git -C "$t" init -q -b main w; t=$t/w
+  git -C "$t" config user.email gate@test; git -C "$t" config user.name gate; git -C "$t" config commit.gpgsign false
+  mkdir -p "$t/src"; echo a > "$t/src/a.ts"; git -C "$t" add -A; git -C "$t" commit -qm upstream
+  local up; up=$(git -C "$t" rev-parse HEAD)
+  git -C "$t" update-ref "$UPSTREAM_REF" "$up"
+  git -C "$t" tag -a -m rel rea-agents-1.0.0 "$up"; git -C "$t" push -q "$r" rea-agents-1.0.0
+  local tagobj; tagobj=$(git -C "$t" rev-parse rea-agents-1.0.0)
+  echo rules > "$t/CLAUDE.md"; git -C "$t" add -A; git -C "$t" commit -qm fork
+  local good; good=$(git -C "$t" rev-parse HEAD)
+  echo b > "$t/src/a.ts"; git -C "$t" commit -qam "edit upstream code on main"
+  local bad; bad=$(git -C "$t" rev-parse HEAD)
+  git -C "$t" switch -q -c side "$good"; echo x > "$t/CLAUDE.md.bak"; git -C "$t" add -A; git -C "$t" commit -qm "near-miss name"
+  local nearmiss; nearmiss=$(git -C "$t" rev-parse HEAD); git -C "$t" switch -q main
+  printf '    rev = "%s"; # pin\n' "$up" > "$t/pin-ok.nix"
+  printf '    rev = "%s"; # pin\n' "0123456789abcdef0123456789abcdef01234567" > "$t/pin-bad.nix"
+  printf '    rev = "%s";\n    rev = "%s";\n' "$up" "$good" > "$t/pin-two.nix"
+  git -C "$t" push -q "$r" "$good:refs/heads/held-by-branch-only"
+  printf '    rev = "%s";\n' "$good" > "$t/pin-branch.nix"
+
+  expect_ok() { if out=$("$@" 2>&1); then n=$((n + 1)); else echo "self-test: expected pass: $* -> $out" >&2; return 1; fi; }
+  expect_fail() { # pattern cmd...
+    local pat=$1; shift
+    if out=$("$@" 2>&1); then echo "self-test: expected FAIL, got pass: $*" >&2; return 1; fi
+    grep -qF -- "$pat" <<<"$out" || { echo "self-test: failed without naming the fix ($pat): $out" >&2; return 1; }
+    n=$((n + 1))
+  }
+  local o=git@github.com:akunito/rea.git u=git@github.com:morluto/rea.git
+  expect_ok check_fork_delta "$t" "$good"
+  expect_fail "branch off upstream/main WITHOUT fork files" check_fork_delta "$t" "$bad"
+  expect_ok check_pin "$t" "$r" "$t/pin-ok.nix"
+  expect_fail "push the upstream release tag" check_pin "$t" "$r" "$t/pin-bad.nix"
+  expect_fail "set REA_DOTFILES" check_pin "$t" "$r" "$t/missing.nix"
+  expect_fail "expected exactly one 40-hex" check_pin "$t" "$r" "$t/pin-two.nix"
+  expect_fail "push the upstream release tag" check_pin "$t" "$r" "$t/pin-branch.nix"
+  expect_fail "branch off upstream/main WITHOUT fork files" check_fork_delta "$t" "$nearmiss"
+  expect_fail "cherry-pick only the upstream change" check_push "$t" pr-remote "git@github.com:Morluto/REA.git" refs/heads/pr/x "$good" refs/heads/pr/x "$ZERO" "$t/pin-ok.nix"
+  expect_fail "cherry-pick only the upstream change" check_push "$t" upstream "/srv/some/mirror.git" refs/heads/pr/x "$good" refs/heads/pr/x "$ZERO" "$t/pin-ok.nix"
+  expect_ok check_upstream_push "$t" "$up"
+  expect_fail "cherry-pick only the upstream change" check_upstream_push "$t" "$good"
+  expect_ok check_push "$t" origin "$o" refs/heads/main "$good" refs/heads/main "$ZERO" "$t/pin-ok.nix"
+  expect_fail "branch off upstream/main WITHOUT fork files" check_push "$t" origin "$o" refs/heads/main "$bad" refs/heads/main "$ZERO" "$t/pin-ok.nix"
+  expect_fail "never reset it to upstream/main" check_push "$t" origin "$o" refs/heads/main "$up" refs/heads/main "$ZERO" "$t/pin-ok.nix"
+  expect_ok check_push "$t" origin "$o" refs/heads/pr/x "$up" refs/heads/pr/x "$ZERO" "$t/pin-ok.nix"
+  expect_fail "cherry-pick only the upstream change" check_push "$t" pr-remote "$u" refs/heads/pr/x "$good" refs/heads/pr/x "$ZERO" "$t/pin-ok.nix"
+  expect_fail "bump the dotfiles pin first" check_push "$t" origin "$o" "(delete)" "$ZERO" refs/tags/rea-agents-1.0.0 "$tagobj" "$t/pin-ok.nix"
+  expect_ok check_push "$t" origin "$o" "(delete)" "$ZERO" refs/tags/other "$good" "$t/pin-ok.nix"
+  expect_fail "do not; main is the fork's trunk" check_push "$t" origin "$o" "(delete)" "$ZERO" refs/heads/main "$good" "$t/pin-ok.nix"
+  git -C "$t" update-ref -d "$UPSTREAM_REF"
+  expect_fail "git remote add upstream" check_fork_delta "$t" "$good"
+  echo "gate: self-test ok ($n cases)"
+)
+
+upstream_checks() { # upstream's own fast gate (typecheck + lint, = its husky pre-push), node from .nvmrc
+  local repo=$1 node
+  node=$(cat "$repo/.nvmrc")
+  echo "gate: npm ci + npm run check:fast in node:${node}-bookworm-slim (docker)"
+  nice -n 10 docker run --rm --memory 12g --cpus 6 \
+    -v "${repo}:${repo}" -w "$repo" -v rea-fork-npm-cache:/root/.npm \
+    -e HUSKY=0 -e TURBO_TELEMETRY_DISABLED=1 -e CI=1 \
+    "node:${node}-bookworm-slim" \
+    sh -c 'npm ci --ignore-scripts --no-audit --no-fund --loglevel=error && npm run check:fast'
+}
+
+main() {
+  local repo=$ROOT rev=HEAD full=no
+  case "${1:-}" in
+    --self-test) self_test; return ;;
+    --push)
+      shift
+      check_push "$repo" "$1" "$2" "$3" "$4" "$5" "$6" "$PIN_FILE"
+      if [ "$5" = refs/heads/main ] && [ "$4" != "$ZERO" ] && ! is_upstream "$1" "$2"; then
+        check_pin "$repo" "$1" "$PIN_FILE"
+      fi
+      return ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --rev) rev=$2; shift 2 ;;
+      --full) full=yes; shift ;;
+      *) echo "usage: scripts/fork/gate [--rev SHA] [--full] | --self-test | --push REMOTE URL LREF LSHA RREF RSHA" >&2; return 2 ;;
+    esac
+  done
+  self_test
+  check_fork_delta "$repo" "$rev"
+  check_pin "$repo" origin "$PIN_FILE"
+  echo "gate: fork checks ok on $(git -C "$repo" rev-parse --short "$rev")"
+  [ "$full" = no ] || upstream_checks "$repo"
+}
+
+main "$@"

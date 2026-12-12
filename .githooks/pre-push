@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Fork pre-push hook. Enable once per clone: git config core.hooksPath .githooks
+# Replaces upstream's .husky/pre-push (`npm run check:fast` needs a host `npm ci`); that check runs as
+# `scripts/fork/gate --full` in docker. Every check here reads the PUSHED commits (ls-tree/diff of LOCAL_SHA),
+# never the working tree; the gate script itself comes from this checkout, so a commit cannot weaken its own gate.
+# Root from this file's path: in a linked worktree git exports GIT_DIR to hooks (the gate unsets it).
+set -euo pipefail
+gate="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/fork/gate"
+"$gate" --self-test
+while read -r lref lsha rref rsha; do
+  "$gate" --push "$1" "$2" "$lref" "$lsha" "$rref" "$rsha"
+done

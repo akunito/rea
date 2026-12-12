@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Real-surface check of the REA sandbox as installed on this machine (DESK / LAPTOP_X13, from dotfiles
+# user/app/rea): builds our own tiny ELF (tier 0), runs it through rea-case -> rea-triage (QEMU microVM)
+# -> rea-cli search/decompile (rootless docker + krun microVM, Ghidra) -> rea-case close, and asserts
+# what each step must return. Evidence: the PASS/FAIL lines on stdout (also <case>/log/verify.txt with --keep).
+# No Claude token needed; network only if rootless docker has to pull gcc:latest.
+#   scripts/fork/verify-sandbox [--keep]     --keep leaves the case in ~/rea/cases for inspection
+# Measured 2026-12-12 on DESK: 76 s warm; the first REA call after a deploy adds ~4 min (docker load of the image).
+set -euo pipefail
+
+keep=no; [ "${1:-}" != --keep ] || keep=yes
+here=$(cd "$(dirname "$0")" && pwd)
+case=verify-$(date +%Y%m%d-%H%M%S)
+d=$HOME/rea/cases/$case
+fails=0
+say() { printf '%s\n' "$*" | tee -a "$d/log/verify.txt"; }
+check() { # label pattern file
+  if grep -qF -- "$2" "$3"; then say "PASS $1"; else say "FAIL $1: '$2' not in $3"; fails=$((fails + 1)); fi
+}
+
+# doctor
+for c in rea-case rea-cli rea-triage docker; do
+  command -v "$c" >/dev/null || { echo "verify: $c missing. REA runs only on DESK/LAPTOP_X13 (dotfiles reaEnable)" >&2; exit 2; }
+done
+docker info --format '{{json .Runtimes}}' | grep -q krun || { echo "verify: rootless docker has no krun runtime" >&2; exit 2; }
+
+b=$(mktemp -d); trap 'rm -rf "$b"' EXIT
+docker run --rm --network none --memory 2g --cpus 2 -v "${here}/fixtures:/src:ro" -v "${b}:/out" \
+  gcc:latest gcc -O1 -o /out/rea-smoke /src/smoke.c
+
+rea-case new "$case" --tier 0 --brief "scripts/fork/verify-sandbox smoke (our own build)" >/dev/null
+rea-case add "$case" "$b/rea-smoke" >/dev/null
+t=$d/target/rea-smoke
+say "verify-sandbox $(date -Iseconds) case=$case rea-cli=$(readlink -f "$(command -v rea-cli)")"
+
+s=$(date +%s)
+# Known gotcha (AINF-681, 2026-12-12): on a tier-0 case the VM cannot copy its out-stage back
+# (out/ belongs to the container uid) and prints a mkdir error; the triage report is in log/.
+rea-triage "$case" >"$d/log/verify-triage.out" 2>&1 || true
+check "triage (QEMU microVM) hashes the target" "$(sha256sum "$t" | cut -d' ' -f1)" "$d/log/triage.txt"
+check "triage proposes a tier" "PROPOSAL:" "$d/log/triage.txt"
+
+rea-cli "$case" search "$t" rea-smoke-marker --provider ghidra --kind strings --format json \
+  --filter-output normalized_result >"$d/log/verify-strings.json" 2>&1 || true
+check "Ghidra string search finds the marker" '"value":"rea-smoke-marker-7f3a"' "$d/log/verify-strings.json"
+
+rea-cli "$case" search "$t" rea_smoke_check --provider ghidra --kind procedures --format json \
+  --filter-output normalized_result >"$d/log/verify-procs.json" 2>&1 || true
+check "Ghidra finds the function by name" '"value":"rea_smoke_check"' "$d/log/verify-procs.json"
+addr=$(sed -n 's/.*"address":"\(0x[0-9a-f]*\)","value":"rea_smoke_check".*/\1/p' "$d/log/verify-procs.json")
+
+if [ -n "$addr" ]; then
+  rea-cli "$case" decompile "$t" "$addr" --provider ghidra --format json \
+    --filter-output normalized_result >"$d/log/verify-decompile.json" 2>&1 || true
+  check "decompiled body calls strcmp" 'strcmp(' "$d/log/verify-decompile.json"
+  check "decompiled body holds the marker" 'rea-smoke-marker-7f3a' "$d/log/verify-decompile.json"
+  check "decompiled body returns the constant" '0x5a17' "$d/log/verify-decompile.json"
+else
+  say "FAIL decompile skipped: no address for rea_smoke_check"; fails=$((fails + 1))
+fi
+say "elapsed $(( $(date +%s) - s )) s"
+
+rea-case close "$case" >/dev/null
+if [ "$fails" -eq 0 ]; then
+  say "verify-sandbox: OK"
+  [ "$keep" = yes ] || echo y | rea-case purge "$case" >/dev/null
+else
+  say "verify-sandbox: $fails FAILED, case kept: $d"
+  exit 1
+fi
