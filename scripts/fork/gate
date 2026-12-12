@@ -2,6 +2,9 @@
 # Gate of the akunito/rea fork. main = upstream (morluto/rea) + the fork-only paths in FORK_PATHS, nothing
 # else. dotfiles (user/app/rea/rea-agents.nix) builds REA from this fork at an upstream release commit that
 # only a TAG of akunito/rea holds (rea-agents-6.5.0 = 3b79af28 is not on main, measured 2026-12-12).
+# GitHub also serves fork-network commits through the fork (codeload 200 for an upstream-only rev, audit
+# 2026-12-12), so losing the tag does not break the fetch today; the pin checks are insurance against the
+# fork leaving the network or GitHub changing that. Cost: one network ls-remote per fast gate / main push.
 #   scripts/fork/gate                fast tier: self-test + fork checks on HEAD + pin held by an origin tag
 #   scripts/fork/gate --rev SHA      same, on SHA
 #   scripts/fork/gate --full         + upstream's own `npm run check:fast` (typecheck + lint) in docker
@@ -42,13 +45,14 @@ check_fork_delta() { # repo rev
     fail "no $UPSTREAM_REF. Fix: git remote add upstream git@github.com:morluto/rea.git && git fetch upstream" || return 1
   base=$(git -C "$repo" merge-base "$rev" "$UPSTREAM_REF") ||
     fail "$rev shares no history with $UPSTREAM_REF" || return 1
-  bad=$(git -C "$repo" diff --name-only "$base" "$rev" | grep -Ev "$FORK_PATHS" || true)
+  # --no-renames: with rename detection `git mv src/x scripts/fork/x` lists only the fork-side path.
+  bad=$(git -C "$repo" diff --no-renames --name-only "$base" "$rev" | grep -Ev "$FORK_PATHS" || true)
   [ -z "$bad" ] || fail "fork branch changes upstream paths (vs $(git -C "$repo" rev-parse --short "$base")):
 $bad
 Fix: upstream code changes go on a branch off upstream/main WITHOUT fork files (PR to morluto/rea); main only takes upstream merges + fork files ($FORK_PATHS). If upstream moved: git fetch upstream" || return 1
 }
 
-# The rev dotfiles builds must stay held by a tag of the fork remote, or a fresh REA build can lose its source.
+# The rev dotfiles builds must stay held by a tag of the fork remote (see the header for why it is insurance).
 check_pin() { # repo remote pinfile
   local repo=$1 remote=$2 pin tags
   pin=$(read_pin "$3") || return 1
@@ -58,11 +62,14 @@ check_pin() { # repo remote pinfile
 Fix: push the upstream release tag (git fetch upstream --tags && git push $remote rea-agents-<version>); never delete or move release tags" || return 1
 }
 
-# Fork-only files must never reach morluto/rea.
+# Fork-only files must never reach morluto/rea: checked in every commit upstream lacks, not the tip tree
+# (a branch off main that `git rm`s the fork files still carries them in its history). Any fork file in the
+# tip came from such a commit, so a separate tip check would add nothing (mutation-tested equivalent).
 check_upstream_push() { # repo rev
   local bad
-  bad=$(git -C "$1" ls-tree -r --name-only "$2" | grep -E "$FORK_PATHS" || true)
-  [ -z "$bad" ] || fail "push to upstream carries fork-only files:
+  bad=$(git -C "$1" log --format= --name-only --no-renames "$2" --not --remotes=upstream |
+        grep -E "$FORK_PATHS" | sort -u || true)
+  [ -z "$bad" ] || fail "upstream-bound branch carries fork-only files (tip or history):
 $bad
 Fix: branch off upstream/main (git switch -c pr/x upstream/main) and cherry-pick only the upstream change" || return 1
 }
@@ -72,14 +79,19 @@ Fix: branch off upstream/main (git switch -c pr/x upstream/main) and cherry-pick
 is_upstream() { [ "$1" = upstream ] || [[ "${2,,}" =~ $UPSTREAM_URL_RE ]]; } # remote url
 
 check_push() { # repo remote url local_ref local_sha remote_ref remote_sha pinfile
-  local repo=$1 remote=$2 url=$3 lsha=$5 rref=$6 rsha=$7 pinfile=$8 pin
+  local repo=$1 remote=$2 url=$3 lsha=$5 rref=$6 rsha=$7 pinfile=$8 pin old new
+  # Any update or deletion of an existing remote tag: peel both sides; unknown old object = fail closed.
+  if [[ "$rref" == refs/tags/* ]] && [ "$rsha" != "$ZERO" ]; then
+    old=$(git -C "$repo" rev-parse -q --verify "$rsha^{commit}" 2>/dev/null) ||
+      fail "cannot peel the remote's $rref ($rsha) locally. Fix: git fetch $remote --tags, then push again" || return 1
+    new=$ZERO
+    [ "$lsha" = "$ZERO" ] || new=$(git -C "$repo" rev-parse "$lsha^{commit}")
+    pin=$(read_pin "$pinfile") || return 1
+    [ "$old" != "$pin" ] || [ "$new" = "$pin" ] ||
+      fail "moving or deleting $rref, the tag that holds the rev dotfiles builds ($pin). Fix: keep it; bump the dotfiles pin first" || return 1
+  fi
   if [ "$lsha" = "$ZERO" ]; then
     [ "$rref" != refs/heads/main ] || fail "deleting main. Fix: do not; main is the fork's trunk" || return 1
-    case "$rref" in refs/tags/*)
-      pin=$(read_pin "$pinfile") || return 1
-      [ "$(git -C "$repo" rev-parse -q --verify "$rsha^{commit}" 2>/dev/null || echo "$rsha")" != "$pin" ] ||
-        fail "deleting $rref, the tag that holds the rev dotfiles builds ($pin). Fix: keep it; bump the dotfiles pin first" || return 1 ;;
-    esac
     return 0
   fi
   if is_upstream "$remote" "$url"; then check_upstream_push "$repo" "$lsha"; return; fi
@@ -88,6 +100,8 @@ check_push() { # repo remote url local_ref local_sha remote_ref remote_sha pinfi
     check_fork_delta "$repo" "$lsha"
   elif [ "$rref" = refs/heads/main ]; then
     fail "main without the fork files ($FORK_PATHS). Fix: main = upstream merges + fork files; never reset it to upstream/main" || return 1
+  else
+    check_upstream_push "$repo" "$lsha" # a branch without fork files is upstream-PR material
   fi
 }
 
@@ -96,7 +110,7 @@ self_test() ( # subshell: the temp repos are removed on every exit path
   t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
   r=$t/remote.git; git init -q --bare "$r"
   git -C "$t" init -q -b main w; t=$t/w
-  git -C "$t" config user.email gate@test; git -C "$t" config user.name gate; git -C "$t" config commit.gpgsign false
+  git -C "$t" config user.email gate@test; git -C "$t" config user.name gate; git -C "$t" config commit.gpgsign false; git -C "$t" config tag.gpgSign false
   mkdir -p "$t/src"; echo a > "$t/src/a.ts"; git -C "$t" add -A; git -C "$t" commit -qm upstream
   local up; up=$(git -C "$t" rev-parse HEAD)
   git -C "$t" update-ref "$UPSTREAM_REF" "$up"
@@ -107,7 +121,16 @@ self_test() ( # subshell: the temp repos are removed on every exit path
   echo b > "$t/src/a.ts"; git -C "$t" commit -qam "edit upstream code on main"
   local bad; bad=$(git -C "$t" rev-parse HEAD)
   git -C "$t" switch -q -c side "$good"; echo x > "$t/CLAUDE.md.bak"; git -C "$t" add -A; git -C "$t" commit -qm "near-miss name"
-  local nearmiss; nearmiss=$(git -C "$t" rev-parse HEAD); git -C "$t" switch -q main
+  local nearmiss; nearmiss=$(git -C "$t" rev-parse HEAD)
+  # tip clean, history dirty: off the fork commit, an upstream change, then the fork files removed
+  git -C "$t" switch -q -c leak "$good"; echo c > "$t/src/a.ts"; git -C "$t" commit -qam change; git -C "$t" rm -q CLAUDE.md; git -C "$t" commit -qm "drop fork files"
+  local leak; leak=$(git -C "$t" rev-parse HEAD)
+  # rename: an upstream file moved under a fork path
+  git -C "$t" switch -q -c mv "$good"; mkdir -p "$t/scripts/fork"; git -C "$t" mv src/a.ts scripts/fork/a.ts; git -C "$t" commit -qm move
+  local moved; moved=$(git -C "$t" rev-parse HEAD)
+  # fork branch marked only by scripts/fork/
+  git -C "$t" switch -q -c sf "$up"; mkdir -p "$t/scripts/fork"; echo x > "$t/scripts/fork/x"; git -C "$t" add scripts/fork/x; git -C "$t" commit -qm sf
+  local sfonly; sfonly=$(git -C "$t" rev-parse HEAD); git -C "$t" switch -q main
   printf '    rev = "%s"; # pin\n' "$up" > "$t/pin-ok.nix"
   printf '    rev = "%s"; # pin\n' "0123456789abcdef0123456789abcdef01234567" > "$t/pin-bad.nix"
   printf '    rev = "%s";\n    rev = "%s";\n' "$up" "$good" > "$t/pin-two.nix"
@@ -142,6 +165,15 @@ self_test() ( # subshell: the temp repos are removed on every exit path
   expect_fail "bump the dotfiles pin first" check_push "$t" origin "$o" "(delete)" "$ZERO" refs/tags/rea-agents-1.0.0 "$tagobj" "$t/pin-ok.nix"
   expect_ok check_push "$t" origin "$o" "(delete)" "$ZERO" refs/tags/other "$good" "$t/pin-ok.nix"
   expect_fail "do not; main is the fork's trunk" check_push "$t" origin "$o" "(delete)" "$ZERO" refs/heads/main "$good" "$t/pin-ok.nix"
+  expect_fail "bump the dotfiles pin first" check_push "$t" origin "$o" refs/heads/main "$good" refs/tags/rea-agents-1.0.0 "$tagobj" "$t/pin-ok.nix"
+  expect_ok check_push "$t" origin "$o" refs/tags/rea-agents-1.0.0 "$tagobj" refs/tags/rea-agents-1.0.0 "$tagobj" "$t/pin-ok.nix"
+  expect_ok check_push "$t" origin "$o" refs/heads/main "$bad" refs/tags/other "$good" "$t/pin-ok.nix"
+  expect_fail "git fetch origin --tags" check_push "$t" origin "$o" "(delete)" "$ZERO" refs/tags/other 0123456789abcdef0123456789abcdef01234567 "$t/pin-ok.nix"
+  expect_fail "carries fork-only files (tip or history)" check_push "$t" origin "$o" refs/heads/leak "$leak" refs/heads/pr/y "$ZERO" "$t/pin-ok.nix"
+  expect_fail "carries fork-only files (tip or history)" check_push "$t" pr-remote "$u" refs/heads/leak "$leak" refs/heads/pr/y "$ZERO" "$t/pin-ok.nix"
+  expect_fail "branch off upstream/main WITHOUT fork files" check_fork_delta "$t" "$moved"
+  expect_ok check_push "$t" origin "$o" refs/heads/sf "$sfonly" refs/heads/main "$ZERO" "$t/pin-ok.nix"
+  expect_fail "carries fork-only files (tip or history)" check_push "$t" pr-remote "$u" refs/heads/sf "$sfonly" refs/heads/pr/x "$ZERO" "$t/pin-ok.nix"
   git -C "$t" update-ref -d "$UPSTREAM_REF"
   expect_fail "git remote add upstream" check_fork_delta "$t" "$good"
   echo "gate: self-test ok ($n cases)"
