@@ -44,11 +44,17 @@ t=$d/target/rea-smoke
 say "verify-sandbox $(date -Iseconds) case=$case rea-cli=$(readlink -f "$(command -v rea-cli)")"
 
 s=$(date +%s)
-# Known gotcha (AINF-681, 2026-12-12): on a tier-0 case the VM cannot copy its out-stage back
-# (out/ belongs to the container uid) and prints a mkdir error; the triage report is in log/.
 rea-triage "$case" >"$d/log/verify-triage.out" 2>&1 || true
 check "triage (QEMU microVM) hashes the target" "$(sha256sum "$t" | cut -d' ' -f1)" "$d/log/triage.txt"
 check "triage proposes a tier" "PROPOSAL:" "$d/log/triage.txt"
+# AINF-681: on a tier-0 case out/ belongs to the container uid, and the VM's cleanup failed to copy its
+# out-stage there (mkdir EACCES + "sweep ... incomplete" in vm-console.log).
+if grep -qE 'Permission denied|sweep of .* incomplete' "$d/log/verify-triage.out" "$d/log/vm-console.log"; then
+  say "FAIL triage cleanup on a tier-0 case: $(grep -hE 'Permission denied|sweep of .* incomplete' "$d/log/verify-triage.out" "$d/log/vm-console.log" | head -2 | tr '\n' ' ')"
+  fails=$((fails + 1))
+else
+  say "PASS triage cleanup on a tier-0 case leaves no sweep error"
+fi
 
 rea-cli "$case" search "$t" rea-smoke-marker --provider ghidra --kind strings --format json \
   --filter-output normalized_result >"$d/log/verify-strings.json" 2>&1 || true
